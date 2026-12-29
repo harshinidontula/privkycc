@@ -170,6 +170,9 @@ class DatabaseHealthResponse(BaseModel):
     status: str
     connected: bool
     dialect: Optional[str] = None
+    driver: Optional[str] = None
+    select_one: Optional[int] = None
+    config_source: Optional[str] = None
     latency_ms: Optional[float] = None
     existing_tables: list[str] = []
     missing_tables: list[str] = []

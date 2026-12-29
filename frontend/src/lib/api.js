@@ -63,6 +63,11 @@ export async function apiRequest(path, options = {}) {
   const contentType = response.headers.get("content-type") || "";
   if (contentType.includes("application/json")) {
     data = await response.json();
+  } else if (path === "/health" || path === "/health/db") {
+    throw new ApiError(
+      "API returned non-JSON content. Check VITE_API_BASE_URL on the frontend deployment.",
+      response.status
+    );
   }
 
   if (!response.ok) {

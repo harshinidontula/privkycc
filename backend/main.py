@@ -20,7 +20,7 @@ if __package__:
     )
     from .config import get_settings
     from .crypto_utils import get_active_issuer_public_key_info
-    from .database import check_db_connection, get_db, init_db
+    from .database import check_db_connection, get_database_config_status, get_db, init_db
     from .issuer_routes import (
         _sync_expiry_status,
         router as issuer_router,
@@ -63,7 +63,7 @@ else:
     )
     from config import get_settings
     from crypto_utils import get_active_issuer_public_key_info
-    from database import check_db_connection, get_db, init_db
+    from database import check_db_connection, get_database_config_status, get_db, init_db
     from issuer_routes import (
         _sync_expiry_status,
         router as issuer_router,
@@ -133,6 +133,23 @@ def _record_audit_log(
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    current_settings = get_settings()
+    db_status = get_database_config_status()
+    origins = current_settings.cors_origin_list
+    logger.info(
+        "Starting PrivKYC API (env=%s, database_configured=%s, db_source=%s, cors_origins_count=%d)",
+        current_settings.environment,
+        db_status["configured"],
+        db_status["source"],
+        len(origins),
+    )
+    if current_settings.environment.lower() == "production" and all(
+        "localhost" in o or "127.0.0.1" in o for o in origins
+    ):
+        logger.warning(
+            "CORS_ORIGINS only allows localhost in production! "
+            "Set CORS_ORIGINS to your Render frontend URL in Render Dashboard."
+        )
     init_db()
     yield
 
@@ -141,7 +158,7 @@ settings = get_settings()
 
 app = FastAPI(
     title="PrivKYC API",
-    description="Your Identity. Your Privacy. Your Control. — Phase 1 Foundation API",
+    description="Your Identity. Your Privacy. Your Control. — PrivKYC API",
     version="0.1.0",
     lifespan=lifespan,
 )
@@ -170,30 +187,65 @@ def root():
     }
 
 
-@app.get("/health", tags=["Health"])
+@app.api_route("/health", methods=["GET", "HEAD"], tags=["Health"])
 def health_check():
+    db_cfg = get_database_config_status()
     return {
         "status": "ok",
         "service": "privkyc-backend",
         "environment": get_settings().environment,
+        "database_configured": db_cfg["configured"],
     }
+
+
+def _safe_db_error_message(exc: Exception) -> str:
+    """Map database/driver exceptions to safe messages without leaking credentials or URLs."""
+    name = type(exc).__name__
+    msg = str(exc).lower()
+    if "no module named" in msg or "modulenotfounderror" in name.lower():
+        return "PostgreSQL driver is missing or incompatible. Verify psycopg2-binary installation."
+    if "password authentication failed" in msg:
+        return "Database authentication failed. Verify DATABASE_URL credentials in Render."
+    if "could not translate host" in msg or "name or service not known" in msg:
+        return "Database host could not be resolved. Verify DATABASE_URL hostname."
+    if "timeout" in msg or "timed out" in msg:
+        return "Database connection timed out. Neon may be waking up or unreachable."
+    if "ssl" in msg or "channel_binding" in msg:
+        return "Database SSL configuration error. Ensure sslmode=require and psycopg2-binary>=2.9.10."
+    if "could not parse" in msg or "invalid dsn" in msg or "valueerror" in name.lower():
+        return "DATABASE_URL format is invalid. Check for extra spaces, quotes, or missing scheme."
+    return f"Database connection failed ({name}). Verify DATABASE_URL and Neon availability."
 
 
 @app.get("/health/db", response_model=DatabaseHealthResponse, tags=["Health"])
 def database_health_check():
     started = time.perf_counter()
+    db_cfg = get_database_config_status()
     try:
         result = check_db_connection()
         latency_ms = round((time.perf_counter() - started) * 1000, 2)
-    except SQLAlchemyError as exc:
-        logger.error("Database health check failed: %s", exc)
+    except (SQLAlchemyError, ImportError, ValueError, OSError) as exc:
+        logger.error("Database health check failed (%s).", type(exc).__name__)
         return JSONResponse(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             content=DatabaseHealthResponse(
                 status="unhealthy",
                 connected=False,
+                config_source=db_cfg["source"],
                 latency_ms=round((time.perf_counter() - started) * 1000, 2),
-                error="Database connection failed. Verify DATABASE_URL and Neon availability.",
+                error=_safe_db_error_message(exc),
+            ).model_dump(),
+        )
+    except Exception as exc:
+        logger.error("Unexpected database health check error (%s).", type(exc).__name__)
+        return JSONResponse(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            content=DatabaseHealthResponse(
+                status="unhealthy",
+                connected=False,
+                config_source=db_cfg["source"],
+                latency_ms=round((time.perf_counter() - started) * 1000, 2),
+                error=_safe_db_error_message(exc),
             ).model_dump(),
         )
 
@@ -204,6 +256,9 @@ def database_health_check():
                 status="unhealthy",
                 connected=False,
                 dialect=result["dialect"],
+                driver=result.get("driver"),
+                select_one=result.get("select_one"),
+                config_source=result.get("config_source"),
                 existing_tables=result["existing_tables"],
                 missing_tables=result["missing_tables"],
                 error=result["error"],
@@ -215,10 +270,13 @@ def database_health_check():
         status="ok" if is_healthy else "degraded",
         connected=True,
         dialect=result["dialect"],
+        driver=result.get("driver"),
+        select_one=result.get("select_one"),
+        config_source=result.get("config_source"),
         latency_ms=latency_ms,
         existing_tables=result["existing_tables"],
         missing_tables=result["missing_tables"],
-        error=None if is_healthy else "Some required tables are missing.",
+        error=None if is_healthy else "Connected, but some required tables are missing.",
     )
     if not is_healthy:
         return JSONResponse(
