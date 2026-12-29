@@ -7,7 +7,16 @@ function normalizeBaseUrl(rawValue) {
   ) {
     cleaned = cleaned.slice(1, -1).trim();
   }
-  return cleaned.replace(/\/+$/, "");
+  if (cleaned && !/^https?:\/\//i.test(cleaned) && !cleaned.startsWith("/")) {
+    const isLocal = /^(localhost|127\.0\.0\.1)(:\d+)?(\/|$)/i.test(cleaned);
+    cleaned = `${isLocal ? "http" : "https"}://${cleaned}`;
+  }
+  cleaned = cleaned.replace(/\/+$/, "");
+  // Avoid double "/api/api/..." if VITE_API_BASE_URL ends with "/api".
+  if (cleaned.toLowerCase().endsWith("/api")) {
+    cleaned = cleaned.slice(0, -4).replace(/\/+$/, "");
+  }
+  return cleaned;
 }
 
 const API_BASE_URL = normalizeBaseUrl(import.meta.env.VITE_API_BASE_URL);
@@ -60,17 +69,19 @@ export async function apiRequest(path, options = {}) {
   }
 
   let response;
+  const requestUrl = `${API_BASE_URL}${path}`;
   try {
-    response = await fetch(`${API_BASE_URL}${path}`, {
+    response = await fetch(requestUrl, {
       method,
       headers,
       body: body !== undefined ? JSON.stringify(body) : undefined,
+      cache: "no-store",
       signal,
     });
   } catch (err) {
     if (err.name === "AbortError") throw err;
     throw new ApiError(
-      "Unable to reach the PrivKYC API server. Verify the backend is running.",
+      `Unable to reach the PrivKYC API server at ${API_BASE_URL || "the current origin"}. Verify the backend is running, CORS_ORIGINS includes this site, and VITE_API_BASE_URL is set correctly.`,
       0
     );
   }
@@ -80,20 +91,13 @@ export async function apiRequest(path, options = {}) {
   const contentType = (response.headers.get("content-type") || "").toLowerCase();
 
   if (response.status !== 204) {
-    rawText = await response.text();
+    rawText = (await response.text()).replace(/^\uFEFF/, "");
     const trimmed = rawText.trim();
     if (trimmed) {
-      const looksJson =
-        contentType.includes("application/json") ||
-        contentType.includes("+json") ||
-        trimmed.startsWith("{") ||
-        trimmed.startsWith("[");
-      if (looksJson) {
-        try {
-          data = JSON.parse(trimmed);
-        } catch {
-          data = null;
-        }
+      try {
+        data = JSON.parse(trimmed);
+      } catch {
+        data = null;
       }
     }
   }
@@ -114,14 +118,20 @@ export async function apiRequest(path, options = {}) {
   }
 
   if (response.status !== 204 && data === null) {
+    const trimmedLower = rawText.trim().toLowerCase();
     const looksHtml =
-      contentType.includes("text/html") || rawText.trim().toLowerCase().startsWith("<!doctype");
-    throw new ApiError(
-      looksHtml
-        ? "API endpoint returned HTML instead of JSON. Verify VITE_API_BASE_URL points to your FastAPI backend URL and rebuild the frontend."
-        : "API endpoint returned an empty or invalid JSON response.",
-      response.status
-    );
+      contentType.includes("text/html") ||
+      trimmedLower.startsWith("<!doctype") ||
+      trimmedLower.startsWith("<html");
+    const resolvedUrl = response.url || requestUrl;
+    const baseMissing = !API_BASE_URL;
+    const details = `HTTP ${response.status}, content-type: ${contentType || "none"}, ${rawText.length} bytes from ${resolvedUrl}`;
+    const hint = baseMissing
+      ? "VITE_API_BASE_URL is empty in this build — set it on privkyc-frontend in Render Dashboard and redeploy."
+      : looksHtml
+      ? "Expected JSON from FastAPI but received HTML. Check that VITE_API_BASE_URL points to your backend service URL (not the frontend static site) and redeploy."
+      : "Expected JSON from FastAPI but received an empty or non-JSON body. Check that VITE_API_BASE_URL points to your FastAPI backend service URL (not a static site or proxy).";
+    throw new ApiError(`${hint} (${details})`, response.status);
   }
 
   return data;
