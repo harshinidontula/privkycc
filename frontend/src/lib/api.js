@@ -1,9 +1,25 @@
-const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL || "").replace(/\/$/, "");
+function normalizeBaseUrl(rawValue) {
+  let cleaned = (rawValue || "").trim();
+  if (
+    cleaned.length >= 2 &&
+    cleaned[0] === cleaned[cleaned.length - 1] &&
+    (cleaned[0] === '"' || cleaned[0] === "'")
+  ) {
+    cleaned = cleaned.slice(1, -1).trim();
+  }
+  return cleaned.replace(/\/+$/, "");
+}
+
+const API_BASE_URL = normalizeBaseUrl(import.meta.env.VITE_API_BASE_URL);
 const TOKEN_STORAGE_KEY = "privkyc_access_token";
 
 export function getStoredToken() {
   try {
-    return window.localStorage.getItem(TOKEN_STORAGE_KEY);
+    const token = window.localStorage.getItem(TOKEN_STORAGE_KEY);
+    if (!token || token === "null" || token === "undefined") {
+      return null;
+    }
+    return token;
   } catch {
     return null;
   }
@@ -11,8 +27,8 @@ export function getStoredToken() {
 
 export function setStoredToken(token) {
   try {
-    if (token) {
-      window.localStorage.setItem(TOKEN_STORAGE_KEY, token);
+    if (typeof token === "string" && token.trim().length > 0) {
+      window.localStorage.setItem(TOKEN_STORAGE_KEY, token.trim());
     } else {
       window.localStorage.removeItem(TOKEN_STORAGE_KEY);
     }
@@ -60,26 +76,52 @@ export async function apiRequest(path, options = {}) {
   }
 
   let data = null;
-  const contentType = response.headers.get("content-type") || "";
-  if (contentType.includes("application/json")) {
-    data = await response.json();
-  } else if (path === "/health" || path === "/health/db") {
-    throw new ApiError(
-      "API returned non-JSON content. Check VITE_API_BASE_URL on the frontend deployment.",
-      response.status
-    );
+  let rawText = "";
+  const contentType = (response.headers.get("content-type") || "").toLowerCase();
+
+  if (response.status !== 204) {
+    rawText = await response.text();
+    const trimmed = rawText.trim();
+    if (trimmed) {
+      const looksJson =
+        contentType.includes("application/json") ||
+        contentType.includes("+json") ||
+        trimmed.startsWith("{") ||
+        trimmed.startsWith("[");
+      if (looksJson) {
+        try {
+          data = JSON.parse(trimmed);
+        } catch {
+          data = null;
+        }
+      }
+    }
   }
 
   if (!response.ok) {
-    const detail =
-      data?.detail ||
-      data?.error ||
-      (Array.isArray(data?.detail) ? data.detail[0]?.msg : null) ||
-      `Request failed with status ${response.status}.`;
-    const message = Array.isArray(detail)
-      ? detail.map((item) => item.msg || String(item)).join(" ")
-      : String(detail);
+    const rawDetail = data?.detail ?? data?.error ?? null;
+    let message = `Request failed with status ${response.status}.`;
+    if (Array.isArray(rawDetail)) {
+      message = rawDetail.map((item) => item?.msg || String(item)).join(" ");
+    } else if (rawDetail && typeof rawDetail === "object") {
+      message = rawDetail.reason || rawDetail.message || JSON.stringify(rawDetail);
+    } else if (rawDetail) {
+      message = String(rawDetail);
+    } else if (rawText.trim() && !contentType.includes("text/html")) {
+      message = rawText.trim().slice(0, 200);
+    }
     throw new ApiError(message, response.status, data);
+  }
+
+  if (response.status !== 204 && data === null) {
+    const looksHtml =
+      contentType.includes("text/html") || rawText.trim().toLowerCase().startsWith("<!doctype");
+    throw new ApiError(
+      looksHtml
+        ? "API endpoint returned HTML instead of JSON. Verify VITE_API_BASE_URL points to your FastAPI backend URL and rebuild the frontend."
+        : "API endpoint returned an empty or invalid JSON response.",
+      response.status
+    );
   }
 
   return data;

@@ -25,9 +25,13 @@ export default function LoginPage() {
     setSubmitting(true);
     try {
       const signedInUser = await login({ email: email.trim(), password });
+      if (!signedInUser?.role) {
+        setError("Login succeeded, but no valid user role was returned. Please try again.");
+        return;
+      }
       navigate(getDashboardPath(signedInUser.role), { replace: true });
     } catch (err) {
-      setError(err.message || "Unable to sign in. Please check your credentials.");
+      setError(err?.message || "Unable to sign in. Please check your credentials.");
     } finally {
       setSubmitting(false);
     }

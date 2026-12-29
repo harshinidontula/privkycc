@@ -66,9 +66,13 @@ export default function RegisterPage() {
         role,
         organization_name: requiresOrg ? organizationName.trim() : null,
       });
+      if (!createdUser?.role) {
+        setError("Registration succeeded, but no valid user role was returned. Please sign in.");
+        return;
+      }
       navigate(getDashboardPath(createdUser.role), { replace: true });
     } catch (err) {
-      setError(err.message || "Unable to create account. Please review your details.");
+      setError(err?.message || "Unable to create account. Please review your details.");
     } finally {
       setSubmitting(false);
     }
